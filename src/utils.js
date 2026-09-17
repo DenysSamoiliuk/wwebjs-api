@@ -200,6 +200,46 @@ const patchSerializedIds = async (client) => {
   })
 }
 
+// The WhatsApp Web build rolled out on 2026-09-17 gave the MediaData model an `id` attribute.
+// `WWebJS.sendMessage` spreads that model into the outgoing message object, so the model's own
+// private storage for it - `__x_id`, holding undefined - lands next to the real `id: newMsgKey`
+// and wins when the Msg model reads its attributes back. `getValidatedSender()` then asks a
+// memoized getter for a message with no id and the page throws `Data passed to getter must
+// include an id property (it's how we memoize) but got undefined`, which is how every media send
+// failed in production from 18:51 that day. Text sends never carry mediaOptions and were fine.
+// Upstream fix is one `delete message.__x_id` inside `WWebJS.sendMessage`
+// (wwebjs/whatsapp-web.js#201923), not released yet - do the same from the outside, on the last
+// hop that still has the message object. Channel and status sends bypass this hop; neither is
+// used here, and bumping whatsapp-web.js once the PR lands covers them.
+// NOTE: the callback is serialized and evaluated in the browser - it must not reference module scope.
+const patchOutgoingMediaId = async (client) => {
+  return await client.pupPage.evaluate(() => {
+    if (window.__wwebjsApiOutgoingMediaId) {
+      return { applied: false, reason: 'already applied' }
+    }
+
+    let action
+    try {
+      action = window.require('WAWebSendMsgChatAction')
+    } catch (error) {
+      return { applied: false, reason: `unable to require the send action: ${error.message}` }
+    }
+    const addAndSendMsgToChat = action && action.addAndSendMsgToChat
+    if (typeof addAndSendMsgToChat !== 'function') {
+      return { applied: false, reason: 'addAndSendMsgToChat is not a function' }
+    }
+
+    action.addAndSendMsgToChat = function (chat, message, ...rest) {
+      // The message is a plain object built by spreading, so its own properties are deletable
+      if (message && typeof message === 'object') { delete message.__x_id }
+      return addAndSendMsgToChat.call(this, chat, message, ...rest)
+    }
+
+    window.__wwebjsApiOutgoingMediaId = true
+    return { applied: true }
+  })
+}
+
 // Called when the library sends a message but hands nothing back. Reports what the page looks
 // like at that moment so the failure can be told apart from a plain rename: whether a fresh
 // MsgKey exposes `_serialized`, and how the keys of the messages already in the chat are shaped.
@@ -400,6 +440,12 @@ const patchWWebLibrary = async (client, sessionId) => {
     logger.error({ sessionId, err: error }, 'Failed to patch serialized ids')
   }
 
+  try {
+    logger.info({ sessionId, ...await patchOutgoingMediaId(client) }, 'Outgoing media id patch')
+  } catch (error) {
+    logger.error({ sessionId, err: error }, 'Failed to patch the outgoing media id')
+  }
+
   patchMediaDownload()
 
   Client.prototype.getChats = async function (searchOptions = {}) {
@@ -486,6 +532,7 @@ module.exports = {
   exposeFunctionIfAbsent,
   logMissingMessage,
   patchSerializedIds,
+  patchOutgoingMediaId,
   patchMediaDownload,
   patchWWebLibrary
 }
