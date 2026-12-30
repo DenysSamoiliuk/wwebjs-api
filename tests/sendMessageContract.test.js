@@ -56,23 +56,6 @@ describe('POST /client/sendMessage', () => {
     expect(res.body.success).toBe(false)
     expect(res.body.error).toMatch(/did not return the sent message/)
   })
-
-  // A page reload drops the in-page patch, and the library then sends the message but hands back
-  // nothing. Re-applying the patch on the way out keeps one missed `ready` from wedging every
-  // later send in that session, which is what a whole morning of production looked like.
-  it('re-applies the page patch so the next send is not broken too', async () => {
-    const evaluated = []
-    const req = createRequest({
-      sendMessage: async () => undefined,
-      pupPage: { evaluate: async (fn) => { evaluated.push(String(fn)); return {} } }
-    })
-    const res = createResponse()
-
-    await sendMessage(req, res)
-
-    expect(res.statusCode).toBe(500)
-    expect(evaluated.some(source => source.includes('__wwebjsApiSerializedIds'))).toBe(true)
-  })
 })
 
 describe('POST /channel/sendMessage', () => {

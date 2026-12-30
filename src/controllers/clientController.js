@@ -1,7 +1,6 @@
 const { MessageMedia, Location, Poll } = require('whatsapp-web.js')
 const { sessions } = require('../sessions')
-const { sendErrorResponse, logMissingMessage, patchWWebLibrary } = require('../utils')
-const { logger } = require('../logger')
+const { sendErrorResponse } = require('../utils')
 
 /**
  * Send a message to a chat using the WhatsApp API
@@ -115,13 +114,6 @@ const sendMessage = async (req, res) => {
     // message would leave them dereferencing undefined. The library returns nothing when it
     // refuses to send the content, which is a failure and has to be reported as one.
     if (!messageOut) {
-      await logMissingMessage(client, chatId)
-      // The library hands back nothing when the page lost the in-page half of the patch, which a
-      // reload does every time. `ready` normally puts it back; re-apply it here as well so a
-      // single missed `ready` cannot wedge the session until the pod is restarted. Deliberately
-      // not a retry: the page already handed the message to WhatsApp and only the lookup of it
-      // failed, so sending again would deliver it twice.
-      await patchWWebLibrary(client, sessionId).catch((err) => logger.error({ sessionId, err }, 'Failed to re-patch WWebJS library'))
       return sendErrorResponse(res, 500, 'whatsapp-web.js did not return the sent message')
     }
     res.json({ success: true, message: messageOut })
