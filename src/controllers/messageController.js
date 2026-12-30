@@ -20,6 +20,40 @@ const _getMessageById = async (client, messageId, chatId) => {
 }
 
 /**
+ * Reacts to a message of a chat. `Message.react` of the library is not used: it looks the message up through an index that
+ * misses on current WhatsApp Web builds (see `patchMediaDownload`), and says nothing when it finds none.
+ * @async
+ * @function
+ * @param {object} client - The chat client.
+ * @param {string} chatId - The ID of the chat to search in.
+ * @param {string} messageId - The ID of the message to react to.
+ * @param {string} reaction - The emoji, an empty string removes the reaction.
+ * @param {number} [searchTimeoutMs] - How long to load the history of the chat in search of the message.
+ * @returns {Promise<boolean>} - False when the message was not found, and then nothing is sent.
+ */
+const reactToMessage = async (client, chatId, messageId, reaction, searchTimeoutMs = 15000) => {
+  // the callback runs in the browser, it must not reference module scope
+  return await client.pupPage.evaluate(async (chatId, messageId, reaction, searchTimeoutMs) => {
+    const chat = await window.WWebJS.getChat(chatId, { getAsModel: false })
+    if (!chat) { return false }
+    const find = (msgs) => msgs.find((msg) => msg.id.id === messageId)
+    const deadline = Date.now() + searchTimeoutMs
+    let msg = find(chat.msgs.getModelsArray())
+    while (!msg && Date.now() < deadline) {
+      const loaded = await Promise.race([
+        window.require('WAWebChatLoadMessages').loadEarlierMsgs({ chat }),
+        new Promise((resolve) => setTimeout(resolve, deadline - Date.now()))
+      ])
+      if (!loaded?.length) { break }
+      msg = find(loaded)
+    }
+    if (!msg) { return false }
+    await window.require('WAWebSendReactionMsgAction').sendReactionToMsg(msg, reaction)
+    return true
+  }, chatId, messageId, reaction, searchTimeoutMs)
+}
+
+/**
  * Gets information about a message's class.
  * @async
  * @function
@@ -424,10 +458,10 @@ const react = async (req, res) => {
   try {
     const { messageId, chatId, reaction = '' } = req.body
     const client = sessions.get(req.params.sessionId)
-    const message = await _getMessageById(client, messageId, chatId)
-    if (!message) { throw new Error('Message not found') }
-    const result = await message.react(reaction)
-    res.json({ success: true, result })
+    if (!await reactToMessage(client, chatId, messageId, reaction)) {
+      return sendErrorResponse(res, 404, 'Message not found')
+    }
+    res.json({ success: true })
   } catch (error) {
     sendErrorResponse(res, 500, error)
   }
@@ -839,6 +873,7 @@ module.exports = {
   getPayment,
   getQuotedMessage,
   react,
+  reactToMessage,
   reply,
   star,
   unstar,
