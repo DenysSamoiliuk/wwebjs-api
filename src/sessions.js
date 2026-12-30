@@ -314,7 +314,7 @@ const setupSession = async (sessionId, options = {}) => {
         })
       }
     } catch (error) {
-      logger.error({ sessionId, err: error }, 'Initialize error')
+      logger.error({ sessionId, err: error, state: await getStateWithDeadline(client, sessionId) }, 'Initialize error')
       // The client never reached `sessions`, so nothing else holds a reference to its browser.
       // Without this every failed restore left a chromium process behind.
       await hardDestroy(client, sessionId)
