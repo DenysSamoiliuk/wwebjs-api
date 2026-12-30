@@ -332,6 +332,45 @@ describe('qr code', () => {
 
     expect(mockClients[0].qr).toBe('https://wa.me/settings/linked_devices#2@ref')
   })
+
+  // The link is read from the page, so the answer for a code may come when the code is already history.
+  describe('that was read too late', () => {
+    let client
+    let answer
+    beforeEach(async () => {
+      await sessionsModule.setupSession('late')
+      client = mockClients[0]
+      answer = {}
+      client.pupPage.evaluate = (fn, code) => new Promise((resolve) => { answer[code] = () => resolve(`link#${code}`) })
+      client.emit('qr', 'old')
+    })
+
+    it('does not replace a newer one', async () => {
+      client.emit('qr', 'new')
+      answer.new()
+      await settle(10)
+      answer.old()
+      await settle(10)
+
+      expect(client.qr).toBe('link#new')
+    })
+
+    it('does not come back after the phone is paired', async () => {
+      client.emit('authenticated')
+      answer.old()
+      await settle(10)
+
+      expect(client.qr).toBeNull()
+    })
+
+    it('is not given out for a closed page', async () => {
+      client.pupPage.isClosed = () => true
+      answer.old()
+      await settle(10)
+
+      expect(client.qr).toBeUndefined()
+    })
+  })
 })
 
 describe('session deletion', () => {

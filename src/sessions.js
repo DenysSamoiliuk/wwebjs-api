@@ -293,6 +293,7 @@ const setupSession = async (sessionId, options = {}) => {
     // background, where the page draws no frames and the library waits for it until the timeout.
     // The folder holds only the tab history, the pairing is stored elsewhere in the profile.
     await fs.promises.rm(path.join(sessionFolderPath, `session-${sessionId}`, 'Default', 'Sessions'), { recursive: true, force: true })
+      .catch((err) => { logger.warn({ sessionId, err }, 'Failed to forget the tabs of the previous run') })
 
     try {
       // `ready` fires again every time the page reloads and the library re-injects itself, not
@@ -408,7 +409,9 @@ const initializeEvents = (client, sessionId) => {
     })
   }
 
+  let lastCode
   client.on('authenticated', () => {
+    lastCode = null
     client.qr = null
     if (isEventEnabled('authenticated')) {
       triggerWebhook(getWebhookUrl(), sessionId, 'authenticated')
@@ -559,7 +562,10 @@ const initializeEvents = (client, sessionId) => {
   }
 
   client.on('qr', async (code) => {
+    lastCode = code
     const qr = await getPaintedQr(client, code)
+    // while the page was read, a newer code came, the phone was paired or the session was stopped
+    if (lastCode !== code || client.pupPage.isClosed()) { return }
     // inject qr code into session
     client.qr = qr
     if (isEventEnabled('qr')) {
