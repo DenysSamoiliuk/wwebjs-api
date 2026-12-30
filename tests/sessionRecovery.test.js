@@ -108,6 +108,22 @@ describe('restart guard', () => {
   })
 })
 
+describe('tabs of the previous run', () => {
+  // Chrome 146+ reopens them after a clean stop, ours lands in the background and never gets ready.
+  it('forgets them before the browser starts and keeps the rest of the profile', async () => {
+    const profile = path.join(process.env.SESSIONS_PATH, 'session-tabs', 'Default')
+    fs.mkdirSync(path.join(profile, 'Sessions'), { recursive: true })
+    fs.writeFileSync(path.join(profile, 'Sessions', 'Tabs_1'), 'x')
+    fs.mkdirSync(path.join(profile, 'IndexedDB'))
+    let left
+    mockHooks.initialize = async () => { left = fs.readdirSync(profile) }
+
+    expect((await sessionsModule.setupSession('tabs')).success).toBe(true)
+
+    expect(left).toEqual(['IndexedDB'])
+  })
+})
+
 describe('browser teardown', () => {
   // A failed initialize used to return without touching the browser, so the chromium process
   // outlived the client that owned it. Every restore leaked one.
@@ -303,6 +319,18 @@ describe('session validation', () => {
 
     expect(result.success).toBe(false)
     expect(result.state).toBe('unresponsive')
+  })
+})
+
+describe('qr code', () => {
+  it('hands out the link the page paints', async () => {
+    await sessionsModule.setupSession('qr')
+    mockClients[0].pupPage.evaluate = async () => 'https://wa.me/settings/linked_devices#2@ref'
+
+    mockClients[0].emit('qr', '2@ref')
+    await settle(10)
+
+    expect(mockClients[0].qr).toBe('https://wa.me/settings/linked_devices#2@ref')
   })
 })
 

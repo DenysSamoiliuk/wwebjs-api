@@ -3,7 +3,7 @@ const fs = require('fs')
 const path = require('path')
 const sessions = new Map()
 const { baseWebhookURL, sessionFolderPath, maxAttachmentSize, setMessagesAsSeen, webVersion, webVersionCacheType, recoverSessions, chromeBin, headless, releaseBrowserLock, proxyUrl, proxyUsername, proxyPassword, protocolTimeoutMs, browserDestroyTimeoutMs, sessionHealthcheckIntervalMs, sessionHealthcheckTimeoutMs, sessionHealthcheckFailures } = require('./config')
-const { triggerWebhook, waitForNestedObject, isEventEnabled, sendMessageSeenStatus, sleep, patchWWebLibrary } = require('./utils')
+const { triggerWebhook, waitForNestedObject, isEventEnabled, sendMessageSeenStatus, sleep, getPaintedQr, patchWWebLibrary } = require('./utils')
 const { logger } = require('./logger')
 const { initWebSocketServer, terminateWebSocketServer, triggerWebSocket } = require('./websocket')
 
@@ -289,6 +289,11 @@ const setupSession = async (sessionId, options = {}) => {
       }
     }
 
+    // Chrome 146+ reopens the tabs of the previous run after a clean stop. Ours may then start in the
+    // background, where the page draws no frames and the library waits for it until the timeout.
+    // The folder holds only the tab history, the pairing is stored elsewhere in the profile.
+    await fs.promises.rm(path.join(sessionFolderPath, `session-${sessionId}`, 'Default', 'Sessions'), { recursive: true, force: true })
+
     try {
       // `ready` fires again every time the page reloads and the library re-injects itself, not
       // just once per session. A reload wipes the in-page half of the patches, so put it back on
@@ -553,7 +558,8 @@ const initializeEvents = (client, sessionId) => {
     })
   }
 
-  client.on('qr', (qr) => {
+  client.on('qr', async (code) => {
+    const qr = await getPaintedQr(client, code)
     // inject qr code into session
     client.qr = qr
     if (isEventEnabled('qr')) {

@@ -90,6 +90,23 @@ const exposeFunctionIfAbsent = async (page, name, fn) => {
   await page.exposeFunction(name, fn)
 }
 
+// WhatsApp Web paints the code inside a link, whatsapp-web.js 1.34.8 hands out the code alone. The page has
+// also lost the function the library calls for a new code after the last one expires, about 3 minutes in, and
+// the page changes its keys then, while the library keeps the old ones. So only the first part has to match.
+// Drop this when the library has https://github.com/wwebjs/whatsapp-web.js/pull/202009
+const getPaintedQr = (client, code) => client.pupPage.evaluate(async (code) => {
+  const { Cmd } = window.require('WAWebCmd')
+  Cmd.refreshQR ??= () => window.require('WAWebBackendEventBus').BackendEventBus.triggerRefreshQR()
+
+  const [ref] = code.split(',')
+  for (let i = 0; i < 20; i++) {
+    const painted = document.querySelector('[data-ref]')?.getAttribute('data-ref')
+    if (painted?.includes(`${ref},`)) { return painted }
+    await new Promise((resolve) => setTimeout(resolve, 100))
+  }
+  return code
+}, code).catch(() => code)
+
 // The WhatsApp Web build rolled out on 2026-09-17 gave the MediaData model an `id` attribute.
 // `WWebJS.sendMessage` spreads that model into the outgoing message object, so the model's own
 // private storage for it - `__x_id`, holding undefined - lands next to the real `id: newMsgKey`
@@ -369,6 +386,7 @@ module.exports = {
   decodeBase64,
   sleep,
   exposeFunctionIfAbsent,
+  getPaintedQr,
   patchOutgoingMediaId,
   patchMediaDownload,
   patchWWebLibrary
