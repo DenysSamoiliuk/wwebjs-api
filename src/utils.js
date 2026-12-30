@@ -1,4 +1,4 @@
-const axios = require('axios')
+const http = require('http')
 const { globalApiKey, disabledCallbacks, enableWebHook, mediaResolveTimeoutMs } = require('./config')
 const { logger } = require('./logger')
 const ChatFactory = require('whatsapp-web.js/src/factories/ChatFactory')
@@ -6,10 +6,19 @@ const Client = require('whatsapp-web.js').Client
 const { Chat, Message } = require('whatsapp-web.js/src/structures')
 const MessageMedia = require('whatsapp-web.js/src/structures/MessageMedia')
 
+// Make fetch obey HTTP_PROXY / HTTPS_PROXY / NO_PROXY
+// shortcut: needs Node >= 24.14, older versions skip the proxy; there set NODE_USE_ENV_PROXY=1 (Node >= 22.21)
+http.setGlobalProxyFromEnv?.()
+
 // Trigger webhook endpoint
 const triggerWebhook = (webhookURL, sessionId, dataType, data) => {
   if (enableWebHook) {
-    axios.post(webhookURL, { dataType, data, sessionId }, { headers: { 'x-api-key': globalApiKey } })
+    fetch(webhookURL, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'x-api-key': globalApiKey },
+      body: JSON.stringify({ dataType, data, sessionId })
+    })
+      .then(res => { if (!res.ok) throw new Error(`HTTP ${res.status}`) })
       .then(() => logger.debug({ sessionId, dataType, data: data || '' }, `Webhook message sent to ${webhookURL}`))
       .catch(error => logger.error({ sessionId, dataType, err: error, data: data || '' }, `Failed to send webhook message to ${webhookURL}`))
   }
@@ -81,124 +90,22 @@ const exposeFunctionIfAbsent = async (page, name, fn) => {
   await page.exposeFunction(name, fn)
 }
 
-// WhatsApp Web 2.3000.x builds (rolled out since July 2026) minify the serialized id field of
-// Wid/MsgKey objects away from `_serialized` - `$1` in the builds reported upstream. Every
-// `id._serialized` read then yields undefined: WWebJS.sendMessage ends with `Msg.get(undefined)`
-// and returns nothing, so `client.sendMessage()` resolves to undefined and this API answers
-// `{ success: true }` without the message. The same rename strips ids from the message, chat and
-// contact payloads and from the webhooks.
-// Upstream issue: https://github.com/wwebjs/whatsapp-web.js/issues/201830
-// Wid and MsgKey are renamed independently and the alias is minifier output, so each class is
-// probed on its own and the alias is discovered by value rather than assumed to be named `$1`.
-// NOTE: the callback is serialized and evaluated in the browser - it must not reference module scope.
-const patchSerializedIds = async (client) => {
-  return await client.pupPage.evaluate(() => {
-    if (window.__wwebjsApiSerializedIds) {
-      return { applied: false, reason: 'already applied' }
-    }
+// WhatsApp Web paints the code inside a link, whatsapp-web.js 1.34.8 hands out the code alone. The page has
+// also lost the function the library calls for a new code after the last one expires, about 3 minutes in, and
+// the page changes its keys then, while the library keeps the old ones. So only the first part has to match.
+// Drop this when the library has https://github.com/wwebjs/whatsapp-web.js/pull/202009
+const getPaintedQr = (client, code) => client.pupPage.evaluate(async (code) => {
+  const { Cmd } = window.require('WAWebCmd')
+  Cmd.refreshQR ??= () => window.require('WAWebBackendEventBus').BackendEventBus.triggerRefreshQR()
 
-    // The alias holds the same value `_serialized` used to hold, so the probe finds it by
-    // recognising the serialized value instead of relying on a name the minifier picked.
-    const findAlias = (probe, isSerialized) => {
-      const names = Object.keys(probe).concat(Object.getOwnPropertyNames(Object.getPrototypeOf(probe) || {}))
-      for (const name of names) {
-        if (name === '_serialized' || name === 'constructor') { continue }
-        let value
-        try { value = probe[name] } catch (error) { continue }
-        if (typeof value === 'string' && isSerialized(value)) { return name }
-      }
-      return null
-    }
-
-    const defineSerialized = (prototype, alias) => {
-      Object.defineProperty(prototype, '_serialized', {
-        configurable: true,
-        get () { return this[alias] },
-        set (value) {
-          Object.defineProperty(this, '_serialized', { value, writable: true, enumerable: true, configurable: true })
-        }
-      })
-    }
-
-    // Returns what happened to one class, so a build that renamed only one of them is visible
-    const restoreClass = (buildProbe, isSerialized) => {
-      let probe
-      try {
-        probe = buildProbe()
-      } catch (error) {
-        return { patched: false, reason: `unable to probe: ${error.message}` }
-      }
-      if (typeof probe._serialized === 'string') {
-        return { patched: false, reason: 'exposes _serialized' }
-      }
-      const alias = findAlias(probe, isSerialized)
-      if (!alias) {
-        return { patched: false, reason: 'no _serialized and no alias found' }
-      }
-      const prototype = Object.getPrototypeOf(probe)
-      if (!prototype || Object.getOwnPropertyDescriptor(prototype, '_serialized')) {
-        return { patched: false, reason: 'prototype is not patchable' }
-      }
-      defineSerialized(prototype, alias)
-      return { patched: true, alias }
-    }
-
-    const createWid = (jid) => window.require('WAWebWidFactory').createWid(jid)
-    const wid = restoreClass(
-      () => createWid('0@c.us'),
-      (value) => value === '0@c.us'
-    )
-    // The probe id is also the value of the key's own `id` field, so the serialized one is the
-    // field that carries the id inside a longer string
-    const msgKey = restoreClass(
-      () => {
-        const MsgKey = window.require('WAWebMsgKey')
-        return new MsgKey({ from: createWid('0@c.us'), to: createWid('0@c.us'), id: 'WWEBJSAPIPROBE', selfDir: 'out' })
-      },
-      (value) => value.includes('WWEBJSAPIPROBE') && value.length > 'WWEBJSAPIPROBE'.length
-    )
-
-    const aliases = [wid.alias, msgKey.alias].filter(Boolean)
-    if (!aliases.length) {
-      return { applied: false, reason: 'nothing to restore', wid, msgKey }
-    }
-
-    // Models are plain copies handed over to node, so they need the field set explicitly
-    const restoreSerialized = (value, depth) => {
-      if (!value || typeof value !== 'object' || depth > 6) { return value }
-      if (Array.isArray(value)) {
-        for (const item of value) { restoreSerialized(item, depth + 1) }
-        return value
-      }
-      if (typeof value._serialized !== 'string') {
-        for (const alias of aliases) {
-          if (typeof value[alias] === 'string') {
-            value._serialized = value[alias]
-            break
-          }
-        }
-      }
-      for (const key of Object.keys(value)) { restoreSerialized(value[key], depth + 1) }
-      return value
-    }
-
-    const models = []
-    for (const name of ['getMessageModel', 'getChatModel', 'getContactModel']) {
-      const getModel = window.WWebJS[name]
-      if (typeof getModel !== 'function') { continue }
-      window.WWebJS[name] = function (...args) {
-        const model = getModel.apply(this, args)
-        return model instanceof Promise
-          ? model.then((resolved) => restoreSerialized(resolved, 0))
-          : restoreSerialized(model, 0)
-      }
-      models.push(name)
-    }
-
-    window.__wwebjsApiSerializedIds = true
-    return { applied: true, wid, msgKey, models }
-  })
-}
+  const [ref] = code.split(',')
+  for (let i = 0; i < 20; i++) {
+    const painted = document.querySelector('[data-ref]')?.getAttribute('data-ref')
+    if (painted?.includes(`${ref},`)) { return painted }
+    await new Promise((resolve) => setTimeout(resolve, 100))
+  }
+  return code
+}, code).catch(() => code)
 
 // The WhatsApp Web build rolled out on 2026-09-17 gave the MediaData model an `id` attribute.
 // `WWebJS.sendMessage` spreads that model into the outgoing message object, so the model's own
@@ -207,10 +114,9 @@ const patchSerializedIds = async (client) => {
 // memoized getter for a message with no id and the page throws `Data passed to getter must
 // include an id property (it's how we memoize) but got undefined`, which is how every media send
 // failed in production from 18:51 that day. Text sends never carry mediaOptions and were fine.
-// Upstream fix is one `delete message.__x_id` inside `WWebJS.sendMessage`
-// (wwebjs/whatsapp-web.js#201923), not released yet - do the same from the outside, on the last
-// hop that still has the message object. Channel and status sends bypass this hop; neither is
-// used here, and bumping whatsapp-web.js once the PR lands covers them.
+// whatsapp-web.js 1.34.8 deletes `__x_id` too, but only when it is truthy, and ours held undefined
+// - so keep doing it on the last hop that still has the message object. Channel and status sends
+// bypass this hop; neither is used here.
 // NOTE: the callback is serialized and evaluated in the browser - it must not reference module scope.
 const patchOutgoingMediaId = async (client) => {
   return await client.pupPage.evaluate(() => {
@@ -238,50 +144,6 @@ const patchOutgoingMediaId = async (client) => {
     window.__wwebjsApiOutgoingMediaId = true
     return { applied: true }
   })
-}
-
-// Called when the library sends a message but hands nothing back. Reports what the page looks
-// like at that moment so the failure can be told apart from a plain rename: whether a fresh
-// MsgKey exposes `_serialized`, and how the keys of the messages already in the chat are shaped.
-const logMissingMessage = async (client, chatId) => {
-  try {
-    const snapshot = await client.pupPage.evaluate(async (chatId) => {
-      const probe = (() => {
-        try {
-          const MsgKey = window.require('WAWebMsgKey')
-          const wid = window.require('WAWebWidFactory').createWid('0@c.us')
-          const key = new MsgKey({ from: wid, to: wid, id: 'WWEBJSAPIPROBE', selfDir: 'out' })
-          return { serialized: key._serialized, fields: Object.keys(key) }
-        } catch (error) {
-          return { error: error.message }
-        }
-      })()
-
-      const lastOutgoing = await (async () => {
-        try {
-          const chat = await window.WWebJS.getChat(chatId, { getAsModel: false })
-          const msgs = (chat && chat.msgs && chat.msgs.getModelsArray()) || []
-          for (let i = msgs.length - 1; i >= 0; i--) {
-            const id = msgs[i] && msgs[i].id
-            if (!id || !id.fromMe) { continue }
-            return {
-              serialized: id._serialized,
-              fields: Object.keys(id),
-              foundInCollection: !!window.require('WAWebCollections').Msg.get(id._serialized)
-            }
-          }
-          return { error: 'no outgoing message in this chat' }
-        } catch (error) {
-          return { error: error.message }
-        }
-      })()
-
-      return { waVersion: window.Debug && window.Debug.VERSION, probe, lastOutgoing }
-    }, chatId)
-    logger.warn({ chatId, ...snapshot }, 'Sent message was not returned by the library')
-  } catch (error) {
-    logger.warn({ chatId, err: error }, 'Sent message was not returned by the library')
-  }
 }
 
 // WhatsApp Web 2.3000.x indexes the Msg collection under a key whatsapp-web.js no longer agrees
@@ -345,8 +207,8 @@ const patchMediaDownload = (resolveTimeoutMs = mediaResolveTimeoutMs) => {
       // application/octet-stream for media type image` (169 of 169 attachments on 2026-08-24), or
       // `MediaDecryptionError: decryptMedia: hmac mismatch` when it gets that far.
       // `msg.downloadMedia()` already decrypts and parks the blob in WhatsApp's own cache, so take
-      // it from there and let the page own the crypto. That is what upstream switched to in
-      // wwebjs/whatsapp-web.js#201697, which is on main but not in any release yet.
+      // it from there and let the page own the crypto. whatsapp-web.js 1.34.8 does the same, but it
+      // still finds the message through the index that misses and asks for the media only once.
       const readBlob = () => {
         // the cache stores upload FormData under the same key, so only take an entry we can read
         const cached = attempt(() => window.require('WAWebMediaInMemoryBlobCache')
@@ -434,12 +296,6 @@ const patchMediaDownload = (resolveTimeoutMs = mediaResolveTimeoutMs) => {
 
 const patchWWebLibrary = async (client, sessionId) => {
   // MUST be run after the 'ready' event fired
-  try {
-    logger.info({ sessionId, ...await patchSerializedIds(client) }, 'Serialized id patch')
-  } catch (error) {
-    logger.error({ sessionId, err: error }, 'Failed to patch serialized ids')
-  }
-
   try {
     logger.info({ sessionId, ...await patchOutgoingMediaId(client) }, 'Outgoing media id patch')
   } catch (error) {
@@ -530,8 +386,7 @@ module.exports = {
   decodeBase64,
   sleep,
   exposeFunctionIfAbsent,
-  logMissingMessage,
-  patchSerializedIds,
+  getPaintedQr,
   patchOutgoingMediaId,
   patchMediaDownload,
   patchWWebLibrary
