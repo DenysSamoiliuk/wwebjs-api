@@ -44,8 +44,9 @@ const reactToMessage = async (client, chatId, messageId, reaction, searchTimeout
         window.require('WAWebChatLoadMessages').loadEarlierMsgs({ chat }),
         new Promise((resolve) => setTimeout(resolve, deadline - Date.now()))
       ])
+      // another search may have loaded the message: a page of history is handed out once, but joins the chat
+      msg = find(loaded || []) || find(chat.msgs.getModelsArray())
       if (!loaded?.length) { break }
-      msg = find(loaded)
     }
     if (!msg) { return false }
     await window.require('WAWebSendReactionMsgAction').sendReactionToMsg(msg, reaction)

@@ -52,6 +52,25 @@ describe('reactToMessage', () => {
     expect(loads).toHaveLength(2)
   })
 
+  it('finds the message when another search in the same chat has loaded it', async () => {
+    const target = message('ABCD')
+    const msgs = []
+    const pages = [[message('1')], [target], [message('2')]]
+    const { client, sent } = createPage({
+      msgs,
+      loadEarlierMsgs: async () => {
+        const page = pages.shift()
+        await new Promise((resolve) => setTimeout(resolve, 5))
+        msgs.unshift(...(page || []))
+        return page
+      }
+    })
+
+    const found = await Promise.all(['👍', '🔥'].map((reaction) => reactToMessage(client, '123@c.us', 'ABCD', reaction)))
+    expect(found).toEqual([true, true])
+    expect(sent).toHaveLength(2)
+  })
+
   it.each([
     ['the history has ended', { history: [[message('1')], []] }],
     ['there is no such chat', { chat: null }]
