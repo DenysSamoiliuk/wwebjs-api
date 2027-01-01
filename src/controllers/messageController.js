@@ -81,6 +81,31 @@ const getClassInfo = async (req, res) => {
 }
 
 /**
+ * Checks whether a message can be revoked for every chat participant. Message.delete(true) falls back to a
+ * local-only delete without any error or return value when revocation is not allowed (message too old, or
+ * sent by someone else without admin rights), so the caller has no other way to notice the difference.
+ * @async
+ * @function
+ * @param {object} client - The chat client.
+ * @param {string} chatId - The ID of the chat to search in.
+ * @param {string} messageId - The ID of the message to check.
+ * @returns {Promise<boolean>} - False when the message is missing or cannot be revoked for everyone.
+ */
+const _canRevokeForEveryone = async (client, chatId, messageId) => {
+  // the callback runs in the browser, it must not reference module scope
+  return await client.pupPage.evaluate(async (chatId, messageId) => {
+    const chat = await window.WWebJS.getChat(chatId, { getAsModel: false })
+    if (!chat) { return false }
+    const msg = chat.msgs.getModelsArray().find((m) => m.id.id === messageId)
+    if (!msg) { return false }
+    return Boolean(
+      window.require('WAWebMsgActionCapability').canSenderRevokeMsg(msg) ||
+      window.require('WAWebMsgActionCapability').canAdminRevokeMsg(msg)
+    )
+  }, chatId, messageId)
+}
+
+/**
  * Deletes a message.
  * @async
  * @function
@@ -91,6 +116,7 @@ const getClassInfo = async (req, res) => {
  * @param {string} req.body.chatId - The chat ID.
  * @param {boolean} req.body.everyone - Whether to delete the message for everyone or just the sender.
  * @returns {Promise<void>} - A Promise that resolves with no value when the function completes.
+ * @throws {Error} If everyone is true but the message can no longer be revoked for everyone.
  */
 const deleteMessage = async (req, res) => {
   /*
@@ -129,6 +155,9 @@ const deleteMessage = async (req, res) => {
     const client = sessions.get(req.params.sessionId)
     const message = await _getMessageById(client, messageId, chatId)
     if (!message) { throw new Error('Message not found') }
+    if (everyone && !(await _canRevokeForEveryone(client, chatId, messageId))) {
+      throw new Error('Message can no longer be deleted for everyone')
+    }
     const result = await message.delete(everyone, clearMedia)
     res.json({ success: true, result })
   } catch (error) {
@@ -699,7 +728,7 @@ const getGroupMentions = async (req, res) => {
  * @param {string} req.body.messageId - The message ID.
  * @param {string} req.body.chatId - The chat ID.
  * @returns {Promise} A Promise that resolves with the result of the message.edit() call.
- * @throws {Error} If message is not found, it throws an error with the message "Message not found".
+ * @throws {Error} If message is not found, or could not be edited.
  */
 const edit = async (req, res) => {
   /*
@@ -736,7 +765,9 @@ const edit = async (req, res) => {
     const client = sessions.get(req.params.sessionId)
     const message = await _getMessageById(client, messageId, chatId)
     if (!message) { throw new Error('Message not found') }
+    // Message.edit() resolves to null instead of throwing when it cannot edit (not our message, edit window expired)
     const editedMessage = await message.edit(content, options)
+    if (!editedMessage) { throw new Error('Message could not be edited') }
     res.json({ success: true, message: editedMessage })
   } catch (error) {
     sendErrorResponse(res, 500, error)
